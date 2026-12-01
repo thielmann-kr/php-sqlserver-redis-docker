@@ -1,12 +1,14 @@
 name: Docker Image CI
 
 # 불변 버전 태그만 게시한다.
-#   - 태그는 VERSION 파일 한 줄(예: 8.2.36-bookworm-v1)에서만 온다.
+#   - PHP 계열마다 폴더(8.2/, 8.3/)가 있고 각각 Dockerfile 과 VERSION 을 가진다.
+#     계열별로 따로 빌드·게시하며, 한쪽이 실패해도 다른 쪽은 계속한다.
+#   - 태그는 <계열>/VERSION 파일 한 줄(예: 8.3.37-bookworm-v1)에서만 온다.
 #   - `latest` 와 날짜 태그는 더 이상 push 하지 않는다. `latest` 를 참조하는 기존
 #     저장소(thielmann_admin, *.source Dockerfile 등)의 PHP 가 예고 없이 바뀌지 않게
 #     하기 위함이다.
 #   - 이미 Docker Hub 에 같은 태그가 있으면 덮어쓰지 않고 게시를 건너뛴다.
-#     이미지를 바꾸려면 VERSION 을 올린다(-v1 -> -v2).
+#     이때는 빌드도 하지 않는다. 이미지를 바꾸려면 VERSION 을 올린다(-v1 -> -v2).
 #   - PR 은 빌드 + 자체검사만 하고 로그인/푸시는 하지 않는다.
 
 on:
@@ -24,7 +26,19 @@ env:
 
 jobs:
   docker:
+    name: PHP ${{ matrix.series }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - series: "8.2"
+            db_exts: sqlsrv,pdo_sqlsrv
+          # 8.3 부터 SQL Server 구성을 넣지 않는다.
+          - series: "8.3"
+            db_exts: pdo_mysql,mysqli
+    env:
+      SERIES: ${{ matrix.series }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -33,12 +47,15 @@ jobs:
         id: ver
         run: |
           set -euo pipefail
-          tag=$(tr -d '[:space:]' < VERSION)
+          tag=$(tr -d '[:space:]' < "$SERIES/VERSION")
           if ! printf '%s' "$tag" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9]+-v[0-9]+$'; then
             echo "::error::VERSION '$tag' 형식 오류 (예: 8.2.36-bookworm-v1)"; exit 1
           fi
           php_ver=${tag%%-*}
-          grep -q "test \"\$(php -r 'echo PHP_VERSION;')\" = \"$php_ver\"" Dockerfile \
+          if [ "${php_ver%.*}" != "$SERIES" ]; then
+            echo "::error::$SERIES/VERSION 의 PHP 버전($php_ver)이 폴더 계열과 다르다"; exit 1
+          fi
+          grep -q "test \"\$(php -r 'echo PHP_VERSION;')\" = \"$php_ver\"" "$SERIES/Dockerfile" \
             || { echo "::error::Dockerfile 의 PHP 버전 검사가 VERSION($php_ver) 과 다르다"; exit 1; }
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
@@ -58,26 +75,29 @@ jobs:
           fi
 
       - name: Set up Docker Buildx
+        if: github.event_name == 'pull_request' || steps.exists.outputs.published == 'false'
         uses: docker/setup-buildx-action@v3
 
       - name: Build (load for self-test)
+        if: github.event_name == 'pull_request' || steps.exists.outputs.published == 'false'
         uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ${{ matrix.series }}
           platforms: linux/amd64
           load: true
           push: false
           tags: local/base:test
 
       - name: Self-test
+        if: github.event_name == 'pull_request' || steps.exists.outputs.published == 'false'
         run: |
           set -euo pipefail
           want=$(echo "${{ steps.ver.outputs.tag }}" | cut -d- -f1)
-          docker run --rm --network none -e WANT="$want" --entrypoint php local/base:test -r '
+          docker run --rm --network none -e WANT="$want" -e DB_EXTS="${{ matrix.db_exts }}" --entrypoint php local/base:test -r '
             $want = getenv("WANT");
             if (PHP_VERSION !== $want) { fwrite(STDERR, "php ".PHP_VERSION." != $want\n"); exit(1); }
             if (ini_get("session.upload_progress.enabled")) { fwrite(STDERR, "upload_progress on\n"); exit(1); }
-            foreach (["sqlsrv","pdo_sqlsrv","redis","gd","intl","zip","pcntl","sodium","mbstring","ftp"] as $e) {
+            foreach (array_merge(explode(",", getenv("DB_EXTS")), ["redis","gd","intl","zip","pcntl","sodium","mbstring","ftp"]) as $e) {
               if (!extension_loaded($e)) { fwrite(STDERR, "missing $e\n"); exit(1); }
             }
             echo "PHP ", PHP_VERSION, " self-test ok\n";'
@@ -97,7 +117,7 @@ jobs:
         if: github.event_name != 'pull_request' && steps.exists.outputs.published == 'false'
         uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ${{ matrix.series }}
           platforms: linux/amd64
           push: true
           provenance: false
